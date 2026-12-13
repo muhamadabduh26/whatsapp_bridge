@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp Baileys Bridge — Multi-Device Manager</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --accent-hover: #ea580c;
+      --green: #22c55e;
+      --yellow: #eab308;
+      --red: #ef4444;
+      --input-bg: #0f172a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 16px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--card-border);
+    }
+    h1 { font-size: 1.35rem; margin: 0; }
+    .subtitle { color: var(--muted); font-size: 0.875rem; margin-top: 2px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 8px 14px; border-radius: 8px; border: 1px solid transparent;
+      font-size: 0.875rem; font-weight: 500; cursor: pointer;
+      background: #334155; color: var(--text);
+    }
+    .btn:hover { background: #475569; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-danger { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+    .btn-sm { padding: 5px 10px; font-size: 0.8rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--card-border); border-radius: 12px;
+      padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .device-name { font-weight: 600; font-size: 1.05rem; }
+    .device-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; color: var(--muted); }
+    .badge {
+      padding: 3px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase;
+    }
+    .badge-connected { background: rgba(34, 197, 94, 0.15); color: #86efac; }
+    .badge-qr { background: rgba(234, 179, 8, 0.15); color: #fde047; }
+    .badge-connecting { background: rgba(59, 130, 246, 0.15); color: #93c5fd; }
+    .badge-disconnected { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; }
+    .meta { font-size: 0.84rem; color: var(--muted); display: grid; gap: 4px; }
+    .meta strong { color: var(--text); font-weight: 500; }
+    .qr-box {
+      background: #fff; border-radius: 10px; padding: 10px; text-align: center; align-self: center;
+    }
+    .qr-box img { display: block; width: 200px; height: 200px; }
+    .qr-hint { color: #334155; font-size: 0.75rem; margin-top: 4px; font-weight: 600; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--card-border); }
+    .logs {
+      background: #0b1120; border: 1px solid var(--card-border); border-radius: 8px;
+      padding: 10px; font-family: ui-monospace, monospace; font-size: 0.75rem;
+      max-height: 180px; overflow-y: auto; white-space: pre-wrap; color: #cbd5e1;
+    }
+    .logs .err { color: #fca5a5; }
+    dialog {
+      background: var(--card); color: var(--text); border: 1px solid var(--card-border);
+      border-radius: 12px; width: min(560px, 95vw); padding: 20px;
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+    .form-grid { display: grid; gap: 12px; margin-top: 12px; }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    label { display: grid; gap: 4px; font-size: 0.82rem; color: var(--muted); }
+    input, select {
+      background: var(--input-bg); color: var(--text); border: 1px solid var(--card-border);
+      border-radius: 8px; padding: 8px 10px; font-size: 0.875rem; width: 100%;
+    }
+    .hidden { display: none !important; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .empty { text-align: center; padding: 48px 16px; color: var(--muted); border: 1px dashed var(--card-border); border-radius: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>WhatsApp Baileys Bridge</h1>
+        <div class="subtitle">Multi-device WhatsApp Web gateway untuk Solaris (URL Webhook &amp; Redis Pub/Sub)</div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn" onclick="loadDevices()">Refresh</button>
+        <button class="btn btn-primary" onclick="openModal()">+ Add Device</button>
+      </div>
+    </header>
+
+    <div id="devices-root" class="grid"></div>
+  </div>
+
+  <dialog id="device-modal">
+    <form id="device-form" onsubmit="saveDevice(event)">
+      <h2 id="modal-title" style="margin:0 0 4px; font-size:1.1rem;">Add Device</h2>
+      <div class="subtitle">Samakan Device ID, API Key, dan Transport dengan halaman Admin → WhatsApp → Devices di Laravel.</div>
+      <input type="hidden" id="f-original-id" />
+
+      <div class="form-grid">
+        <div class="row-2">
+          <label>Name / Label
+            <input id="f-name" required placeholder="Sunny Service" />
+          </label>
+          <label>Device ID (unik)
+            <input id="f-device-id" required placeholder="hotel-arjuna" />
+          </label>
+        </div>
+
+        <label>API Key
+          <div style="display:flex; gap:6px;">
+            <input id="f-api-key" required />
+            <button type="button" class="btn btn-sm" onclick="genKey('f-api-key')">Generate</button>
+          </div>
+        </label>
+
+        <div class="row-2">
+          <label>Transport
+            <select id="f-transport" onchange="toggleTransport()">
+              <option value="url">URL (HTTP Webhook)</option>
+              <option value="redis">Redis (Pub/Sub)</option>
+            </select>
+          </label>
+          <label>Status
+            <select id="f-enabled">
+              <option value="true">Enabled (Auto-connect)</option>
+              <option value="false">Disabled</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="sec-url" class="form-grid" style="margin-top:0;">
+          <label>Laravel Webhook URL
+            <input id="f-webhook-url" placeholder="http://127.0.0.1:8000/webhooks/whatsapp" />
+          </label>
+          <label>Webhook Secret
+            <div style="display:flex; gap:6px;">
+              <input id="f-webhook-secret" placeholder="local-webhook-secret" />
+              <button type="button" class="btn btn-sm" onclick="genKey('f-webhook-secret')">Generate</button>
+            </div>
+          </label>
+        </div>
+
+        <div id="sec-redis" class="form-grid hidden" style="margin-top:0;">
+          <div class="row-2">
+            <label>Redis Host
+              <input id="f-redis-host" placeholder="127.0.0.1" />
+            </label>
+            <label>Redis Port
+              <input id="f-redis-port" type="number" value="6379" />
+            </label>
+          </div>
+          <div class="row-2">
+            <label>Redis Username (opsional)
+              <input id="f-redis-username" placeholder="default" />
+            </label>
+            <label>Redis Password (opsional)
+              <input id="f-redis-password" type="password" />
+            </label>
+          </div>
+          <label>Redis Channel
+            <input id="f-redis-channel" placeholder="wa:inbound:hotel-arjuna" />
+          </label>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Device</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="logs-modal">
+    <h2 id="logs-title" style="margin:0 0 10px; font-size:1.05rem;">Device Logs</h2>
+    <div id="logs-body" class="logs" style="max-height:360px;"></div>
+    <div class="modal-footer">
+      <button type="button" class="btn" onclick="document.getElementById('logs-modal').close()">Close</button>
+    </div>
+  </dialog>
+
+  <script>
+    let devicesCache = [];
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function genKey(id) {
+      const bytes = new Uint8Array(18);
+      crypto.getRandomValues(bytes);
+      document.getElementById(id).value = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function toggleTransport() {
+      const t = document.getElementById('f-transport').value;
+      document.getElementById('sec-url').classList.toggle('hidden', t !== 'url');
+      document.getElementById('sec-redis').classList.toggle('hidden', t !== 'redis');
+    }
+
+    async function loadDevices() {
+      const res = await fetch('/admin/api/devices');
+      if (!res.ok) return;
+      const json = await res.json();
+      devicesCache = json.data || [];
+      renderDevices();
+    }
+
+    function renderDevices() {
+      const root = document.getElementById('devices-root');
+      if (devicesCache.length === 0) {
+        root.innerHTML = '<div class="empty">Belum ada device. Klik <strong>+ Add Device</strong> untuk mulai.</div>';
+        return;
+      }
+
+      root.innerHTML = devicesCache.map((d) => {
+        const badgeClass = `badge-${d.status}`;
+        const target = d.transport === 'redis'
+          ? `Redis ${esc(d.redis?.host)}:${esc(d.redis?.port)} (${esc(d.redis?.channel)})`
+          : `URL ${esc(d.webhook_url || '-')}`;
+
+        const qrHtml = d.qr_data_url ? `
+          <div class="qr-box">
+            <img src="${d.qr_data_url}" alt="QR Code" />
+            <div class="qr-hint">Scan dari WhatsApp HP</div>
+          </div>
+        ` : '';
+
+        return `
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="device-name">${esc(d.name)}</div>
+                <div class="device-id">${esc(d.device_id)}</div>
+              </div>
+              <span class="badge ${badgeClass}">${esc(d.status)}</span>
+            </div>
+
+            ${qrHtml}
+
+            <div class="meta">
+              <div>Nomor: <strong>${d.phone_number ? '+' + esc(d.phone_number) : '-'}</strong></div>
+              <div>Transport: <strong>${esc(d.transport.toUpperCase())}</strong></div>
+              <div style="word-break:break-all;">Target: <strong>${target}</strong></div>
+              <div>Terkirim sesi ini: <strong>${d.daily_used}</strong></div>
+              ${d.last_error ? `<div style="color:#fca5a5;">Info: ${esc(d.last_error)}</div>` : ''}
+            </div>
+
+            <div class="actions">
+              <button class="btn btn-sm btn-primary" onclick="connectDevice('${esc(d.device_id)}')">Connect</button>
+              <button class="btn btn-sm" onclick="openModal('${esc(d.device_id)}')">Edit</button>
+              <button class="btn btn-sm" onclick="showLogs('${esc(d.device_id)}')">Logs</button>
+              <button class="btn btn-sm btn-danger" onclick="logoutDevice('${esc(d.device_id)}')">Logout</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteDevice('${esc(d.device_id)}')">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function openModal(deviceId = null) {
+      const modal = document.getElementById('device-modal');
+      const existing = deviceId ? devicesCache.find((d) => d.device_id === deviceId) : null;
+      document.getElementById('modal-title').textContent = existing ? `Edit Device: ${existing.device_id}` : 'Add Device';
+      document.getElementById('f-original-id').value = existing ? existing.device_id : '';
+      document.getElementById('f-name').value = existing?.name || '';
+      document.getElementById('f-device-id').value = existing?.device_id || '';
+      document.getElementById('f-api-key').value = existing?.api_key || '';
+      document.getElementById('f-transport').value = existing?.transport || 'url';
+      document.getElementById('f-enabled').value = String(existing?.enabled ?? true);
+      document.getElementById('f-webhook-url').value = existing?.webhook_url || 'http://127.0.0.1:8000/webhooks/whatsapp';
+      document.getElementById('f-webhook-secret').value = existing?.webhook_secret || '';
+      document.getElementById('f-redis-host').value = existing?.redis?.host || '127.0.0.1';
+      document.getElementById('f-redis-port').value = existing?.redis?.port || 6379;
+      document.getElementById('f-redis-username').value = existing?.redis?.username || '';
+      document.getElementById('f-redis-password').value = existing?.redis?.password || '';
+      document.getElementById('f-redis-channel').value = existing?.redis?.channel || '';
+      if (!existing) {
+        genKey('f-api-key');
+        genKey('f-webhook-secret');
+      }
+      toggleTransport();
+      modal.showModal();
+    }
+
+    function closeModal() {
+      document.getElementById('device-modal').close();
+    }
+
+    async function saveDevice(e) {
+      e.preventDefault();
+      const origId = document.getElementById('f-original-id').value;
+      const body = {
+        name: document.getElementById('f-name').value,
+        device_id: document.getElementById('f-device-id').value,
+        api_key: document.getElementById('f-api-key').value,
+        transport: document.getElementById('f-transport').value,
+        enabled: document.getElementById('f-enabled').value === 'true',
+        webhook_url: document.getElementById('f-webhook-url').value,
+        webhook_secret: document.getElementById('f-webhook-secret').value,
+        redis: {
+          host: document.getElementById('f-redis-host').value,
+          port: Number(document.getElementById('f-redis-port').value || 6379),
+          username: document.getElementById('f-redis-username').value,
+          password: document.getElementById('f-redis-password').value,
+          channel: document.getElementById('f-redis-channel').value || `wa:inbound:${document.getElementById('f-device-id').value}`,
+        },
+      };
+
+      const url = origId ? `/admin/api/devices/${encodeURIComponent(origId)}` : '/admin/api/devices';
+      const method = origId ? 'PUT' : 'POST';
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.message || 'Gagal menyimpan device');
+        return;
+      }
+      closeModal();
+      await loadDevices();
+    }
+
+    async function connectDevice(id) {
+      await fetch(`/admin/api/devices/${encodeURIComponent(id)}/connect`, { method: 'POST' });
+      await loadDevices();
+    }
+
+    async function logoutDevice(id) {
+      if (!confirm(`Logout WhatsApp untuk device "${id}"? Anda perlu scan QR ulang.`)) return;
+      await fetch(`/admin/api/devices/${encodeURIComponent(id)}/logout`, { method: 'POST' });
+      await loadDevices();
+    }
+
+    async function deleteDevice(id) {
+      if (!confirm(`Hapus device "${id}" beserta sesi loginnya?`)) return;
+      await fetch(`/admin/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await loadDevices();
+    }
+
+    function showLogs(id) {
+      const d = devicesCache.find((x) => x.device_id === id);
+      document.getElementById('logs-title').textContent = `Logs: ${id}`;
+      const body = document.getElementById('logs-body');
+      if (!d || !d.logs?.length) {
+        body.textContent = 'Belum ada log.';
+      } else {
+        body.innerHTML = d.logs.map((l) => {
+          const cls = l.level === 'error' ? 'err' : '';
+          return `<div class="${cls}">[${esc(l.ts)}] ${esc(l.message)}</div>`;
+        }).join('');
+      }
+      document.getElementById('logs-modal').showModal();
+    }
+
+    loadDevices();
+    setInterval(loadDevices, 3000);
+  </script>
+</body>
+</html>

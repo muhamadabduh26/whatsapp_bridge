@@ -1,0 +1,351 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import express from 'express';
+import multer from 'multer';
+import { DeviceStore } from './deviceStore.js';
+import { WaManager, toJid } from './waManager.js';
+
+// Load optional .env file without extra dependencies
+try {
+  const envRaw = await fs.readFile(path.resolve('.env'), 'utf8');
+  for (const line of envRaw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const idx = trimmed.indexOf('=');
+    if (idx === -1) continue;
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim();
+    if (!(key in process.env)) process.env[key] = val;
+  }
+} catch {
+  // .env is optional
+}
+
+const HOST = process.env.HOST || '127.0.0.1';
+const PORT = Number(process.env.PORT || 3100);
+const ADMIN_USER = process.env.ADMIN_USER || 'admin';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'change-me-on-vps';
+
+const store = new DeviceStore(process.env.DATA_DIR || './data');
+await store.init({
+  device_id: process.env.DEVICE_ID || 'local-baileys',
+  api_key: process.env.API_KEY || 'local-dev-key',
+  name: 'Default Local Baileys',
+  transport: 'url',
+  webhook_url: process.env.LARAVEL_WEBHOOK_URL || 'http://127.0.0.1:8000/webhooks/whatsapp',
+  webhook_secret: process.env.WEBHOOK_SECRET || 'local-webhook-secret',
+});
+
+const manager = new WaManager({
+  store,
+  authRoot: process.env.AUTH_DIR || './auth_info',
+  mediaRoot: process.env.MEDIA_CACHE_DIR || './media_cache',
+  logLevel: process.env.LOG_LEVEL || 'error',
+  mediaTtlHours: Number(process.env.MEDIA_TTL_HOURS || 168),
+});
+
+const app = express();
+app.use(express.json());
+const upload = multer({ storage: multer.memoryStorage() });
+
+// Basic Auth middleware for Web UI & Admin API
+function requireAdminAuth(req, res, next) {
+  const header = req.header('Authorization') || '';
+  if (!header.startsWith('Basic ')) {
+    res.setHeader('WWW-Authenticate', 'Basic realm="WhatsApp Baileys Bridge"');
+    return res.status(401).send('Authentication required');
+  }
+  const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+  const idx = decoded.indexOf(':');
+  const user = idx === -1 ? '' : decoded.slice(0, idx);
+  const pass = idx === -1 ? '' : decoded.slice(idx + 1);
+  if (user !== ADMIN_USER || pass !== ADMIN_PASSWORD) {
+    res.setHeader('WWW-Authenticate', 'Basic realm="WhatsApp Baileys Bridge"');
+    return res.status(401).send('Invalid credentials');
+  }
+  next();
+}
+
+// Health check
+app.get('/healthz', (req, res) => {
+  res.json({ ok: true, devices: store.list().length });
+});
+
+// Web UI (protected)
+app.get('/', requireAdminAuth, (req, res) => {
+  res.sendFile(path.resolve('public/index.html'));
+});
+
+// Admin API (protected)
+app.get('/admin/api/devices', requireAdminAuth, (req, res) => {
+  const items = store.list().map((d) => manager.getDeviceSnapshot(d));
+  res.json({ data: items });
+});
+
+app.post('/admin/api/devices', requireAdminAuth, async (req, res) => {
+  try {
+    const device = await store.upsert(req.body);
+    if (device.enabled) manager.startDevice(device.device_id);
+    res.json({ data: manager.getDeviceSnapshot(device) });
+  } catch (err) {
+    res.status(422).json({ message: err.message });
+  }
+});
+
+app.put('/admin/api/devices/:deviceId', requireAdminAuth, async (req, res) => {
+  try {
+    const prevId = req.params.deviceId;
+    if (!store.get(prevId)) return res.status(404).json({ message: 'Device not found' });
+    const device = await store.upsert(req.body, prevId);
+    if (prevId !== device.device_id) {
+      await manager.stopDevice(prevId);
+    }
+    if (device.enabled) manager.startDevice(device.device_id);
+    else await manager.stopDevice(device.device_id);
+    res.json({ data: manager.getDeviceSnapshot(device) });
+  } catch (err) {
+    res.status(422).json({ message: err.message });
+  }
+});
+
+app.post('/admin/api/devices/:deviceId/connect', requireAdminAuth, async (req, res) => {
+  const device = store.get(req.params.deviceId);
+  if (!device) return res.status(404).json({ message: 'Device not found' });
+  await manager.startDevice(device.device_id);
+  res.json({ data: manager.getDeviceSnapshot(device) });
+});
+
+app.post('/admin/api/devices/:deviceId/logout', requireAdminAuth, async (req, res) => {
+  const device = store.get(req.params.deviceId);
+  if (!device) return res.status(404).json({ message: 'Device not found' });
+  await manager.logoutDevice(device.device_id);
+  res.json({ data: manager.getDeviceSnapshot(device) });
+});
+
+app.delete('/admin/api/devices/:deviceId', requireAdminAuth, async (req, res) => {
+  const device = store.get(req.params.deviceId);
+  if (!device) return res.status(404).json({ message: 'Device not found' });
+  await manager.removeDevice(device.device_id);
+  res.json({ ok: true });
+});
+
+// Media file serving for Laravel DownloadWaMediaJob
+app.get('/media/files/:deviceId/:mediaId', async (req, res) => {
+  try {
+    const item = await manager.getMediaFile(req.params.deviceId, req.params.mediaId);
+    res.setHeader('Content-Type', item.mimetype);
+    res.send(item.buffer);
+  } catch {
+    res.status(404).json({ message: 'Media not found' });
+  }
+});
+
+// Solaris Device API auth middleware
+function requireDeviceAuth(req, res, next) {
+  const deviceId = req.header('X-Device-Id');
+  const apiKey = req.header('X-Api-Key');
+  const device = deviceId ? store.get(deviceId) : null;
+  if (!device || device.api_key !== apiKey) {
+    return res.status(401).json({ message: 'Invalid X-Device-Id or X-Api-Key' });
+  }
+  req.waDevice = device;
+  req.waSession = manager.getOrCreateSession(device.device_id);
+  next();
+}
+
+app.get('/me', requireDeviceAuth, (req, res) => {
+  const d = req.waDevice;
+  const s = req.waSession;
+  res.json({
+    data: {
+      id: d.device_id,
+      name: d.name,
+      phone_number: s.phoneNumber,
+      is_connected: s.isConnected,
+      daily_used: s.dailyUsed,
+      quota: null,
+    },
+  });
+});
+
+app.post('/me/connect', requireDeviceAuth, async (req, res) => {
+  await manager.startDevice(req.waDevice.device_id);
+  res.json({ message: 'Connecting' });
+});
+
+app.post('/me/logout', requireDeviceAuth, async (req, res) => {
+  await manager.logoutDevice(req.waDevice.device_id);
+  res.json({ message: 'Logged out' });
+});
+
+app.get('/me/qr', requireDeviceAuth, (req, res) => {
+  const d = req.waDevice;
+  const s = req.waSession;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  s.sseClients.add(res);
+  if (!s.sock && !s.isConnecting) {
+    manager.startDevice(d.device_id);
+  }
+
+  if (s.isConnected) {
+    res.write(`data: ${JSON.stringify({ type: 'status', status: 'connected' })}\n\n`);
+  } else if (s.lastQr) {
+    res.write(`data: ${JSON.stringify({ type: 'qr', qr: s.lastQr })}\n\n`);
+  }
+
+  req.on('close', () => {
+    s.sseClients.delete(res);
+  });
+});
+
+app.post('/messages/send/text', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (!s.sock || !s.isConnected) {
+    return res.status(503).json({ message: 'WhatsApp device is not connected' });
+  }
+  const { to, message } = req.body;
+  const sent = await s.sock.sendMessage(toJid(to), { text: String(message || '') });
+  const messageId = sent?.key?.id || crypto.randomUUID();
+  s.sentByApiIds.add(messageId);
+  s.dailyUsed += 1;
+  res.json({ data: { message_id: messageId } });
+});
+
+app.post('/media/upload/direct', requireDeviceAuth, upload.single('file'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ message: 'No file uploaded' });
+  }
+  const s = req.waSession;
+  const uploadId = crypto.randomUUID();
+  const filename = req.body?.filename || req.file.originalname;
+  const mimetype = req.body?.mimetype || req.file.mimetype;
+  s.uploads.set(uploadId, {
+    buffer: req.file.buffer,
+    filename,
+    mimetype,
+    size: req.file.size,
+  });
+  res.json({
+    data: {
+      upload_id: uploadId,
+      filename,
+      mimetype,
+      size: req.file.size,
+    },
+  });
+});
+
+app.post('/messages/send/media', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (!s.sock || !s.isConnected) {
+    return res.status(503).json({ message: 'WhatsApp device is not connected' });
+  }
+  const { to, upload_id: uploadId, caption } = req.body;
+  const item = s.uploads.get(uploadId);
+  if (!item) {
+    return res.status(404).json({ message: 'Upload not found' });
+  }
+  s.uploads.delete(uploadId);
+
+  let payload;
+  if (item.mimetype.startsWith('image/')) {
+    payload = { image: item.buffer, caption: caption || undefined, mimetype: item.mimetype };
+  } else if (item.mimetype.startsWith('video/')) {
+    payload = { video: item.buffer, caption: caption || undefined, mimetype: item.mimetype };
+  } else if (item.mimetype.startsWith('audio/')) {
+    payload = { audio: item.buffer, mimetype: item.mimetype };
+  } else {
+    payload = { document: item.buffer, fileName: item.filename, mimetype: item.mimetype, caption: caption || undefined };
+  }
+
+  const sent = await s.sock.sendMessage(toJid(to), payload);
+  const messageId = sent?.key?.id || crypto.randomUUID();
+  s.sentByApiIds.add(messageId);
+  s.dailyUsed += 1;
+  res.json({ data: { message_id: messageId } });
+});
+
+app.post('/messages/typing/start', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (s.sock && s.isConnected && req.body?.to) {
+    await s.sock.sendPresenceUpdate(req.body.type || 'composing', toJid(req.body.to));
+  }
+  res.json({ message: 'OK' });
+});
+
+app.post('/messages/typing/stop', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (s.sock && s.isConnected && req.body?.to) {
+    await s.sock.sendPresenceUpdate('paused', toJid(req.body.to));
+  }
+  res.json({ message: 'OK' });
+});
+
+app.post('/messages/read', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (s.sock && s.isConnected && req.body?.to && Array.isArray(req.body?.messageIds)) {
+    const jid = toJid(req.body.to);
+    const keys = req.body.messageIds.map((id) => ({ remoteJid: jid, id }));
+    await s.sock.readMessages(keys);
+  }
+  res.json({ message: 'OK' });
+});
+
+app.get('/contacts/:phone/check', requireDeviceAuth, async (req, res) => {
+  const s = req.waSession;
+  if (!s.sock || !s.isConnected) {
+    return res.status(503).json({ message: 'WhatsApp device is not connected' });
+  }
+  const phone = String(req.params.phone).replace(/\D/g, '');
+  const results = await s.sock.onWhatsApp(phone);
+  const match = results?.[0];
+  if (!match?.exists) {
+    return res.status(404).json({ message: 'Not on WhatsApp' });
+  }
+  res.json({ data: { phone, jid: match.jid } });
+});
+
+app.get('/contacts/:phone/profile-picture', requireDeviceAuth, async (req, res) => {
+  const url = await manager.fetchProfilePicCached(req.waDevice.device_id, req.params.phone);
+  res.json({ data: { url } });
+});
+
+app.post('/contacts/profile-pictures', requireDeviceAuth, async (req, res) => {
+  const phones = Array.isArray(req.body?.phones) ? req.body.phones : [];
+  const entries = await Promise.all(
+    phones.map(async (phone) => [phone, await manager.fetchProfilePicCached(req.waDevice.device_id, phone)])
+  );
+  res.json({ data: Object.fromEntries(entries) });
+});
+
+app.get('/history', requireDeviceAuth, (req, res) => {
+  const s = req.waSession;
+  const limit = Math.min(Math.max(Number(req.query.limit || 500), 1), 500);
+  const offset = Math.max(Number(req.query.cursor || 0), 0);
+  const slice = s.historyItems.slice(offset, offset + limit);
+  const nextOffset = offset + slice.length;
+  const hasMore = nextOffset < s.historyItems.length;
+
+  res.json({
+    data: { items: slice },
+    meta: {
+      has_more: hasMore,
+      next_cursor: hasMore ? String(nextOffset) : null,
+      sync_id: s.historySyncId,
+      total_items: s.historyItems.length,
+    },
+  });
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`[whatsapp-baileys-bridge] Multi-device bridge listening on http://${HOST}:${PORT}`);
+  console.log(`[whatsapp-baileys-bridge] Web UI: http://${HOST}:${PORT}/ (user: ${ADMIN_USER})`);
+  manager.startAllEnabled();
+  setInterval(() => manager.cleanupMediaCache(), 6 * 3600 * 1000);
+});
