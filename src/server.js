@@ -289,10 +289,16 @@ app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
 
   const chunks = [];
   for (let i = 0; i < totalChunks; i += 1) {
+    const start = i * chunkSize;
+    const end = Math.min(size, (i + 1) * chunkSize);
     const sig = signChunkUrl({ uploadId, index: i, expiresSec, secret });
     chunks.push({
       index: i,
       url: `/media/upload/${uploadId}/chunk?index=${i}&expires=${expiresSec}&sig=${sig}`,
+      start,
+      end,
+      offset: start,
+      size: end - start,
     });
   }
 
