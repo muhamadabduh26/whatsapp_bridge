@@ -279,7 +279,7 @@ app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
   cleanupExpiredPendingUploads();
   const filename = String(req.body?.filename || 'file');
   const mimetype = String(req.body?.mimetype || 'application/octet-stream');
-  const size = Math.max(0, Number(req.body?.size || 0));
+  const size = Math.max(0, Number(req.body?.size ?? req.body?.file_size ?? 0));
   const chunkSize = DEFAULT_CHUNK_SIZE;
   const totalChunks = Math.max(1, Math.ceil(size / chunkSize));
   const uploadId = crypto.randomUUID();
@@ -290,7 +290,8 @@ app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
   const chunks = [];
   for (let i = 0; i < totalChunks; i += 1) {
     const start = i * chunkSize;
-    const end = Math.min(size, (i + 1) * chunkSize);
+    const end = size > 0 ? Math.min(size, (i + 1) * chunkSize) : chunkSize;
+    const chunkBytes = end - start;
     const sig = signChunkUrl({ uploadId, index: i, expiresSec, secret });
     chunks.push({
       index: i,
@@ -298,7 +299,7 @@ app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
       start,
       end,
       offset: start,
-      size: end - start,
+      size: chunkBytes,
     });
   }
 
@@ -321,7 +322,7 @@ app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
       total_chunks: totalChunks,
       chunk_size: chunkSize,
       chunks,
-      expires_at: new Date(expiresAtMs).toISOString(),
+      expires_at: expiresAtMs,
     },
   });
 });
