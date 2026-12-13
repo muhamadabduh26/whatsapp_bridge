@@ -430,6 +430,8 @@ app.post('/media/upload/:uploadId/complete', requireDeviceAuth, (req, res) => {
     size: buffer.length,
   });
 
+  manager.addLog(req.waDevice.device_id, 'info', `Media upload completed: ${pending.filename} (${buffer.length} bytes, upload_id=${uploadId})`);
+
   res.json({
     data: {
       upload_id: uploadId,
@@ -445,12 +447,14 @@ app.post('/messages/send/media', requireDeviceAuth, async (req, res) => {
   if (!s.sock || !s.isConnected) {
     return res.status(503).json({ message: 'WhatsApp device is not connected' });
   }
-  const { to, upload_id: uploadId, caption } = req.body;
+  const to = req.body?.to;
+  const uploadId = req.body?.upload_id || req.body?.uploadId;
+  const caption = req.body?.caption;
   const item = s.uploads.get(uploadId);
   if (!item) {
+    manager.addLog(req.waDevice.device_id, 'error', `send/media failed: upload_id ${uploadId} not found`);
     return res.status(404).json({ message: 'Upload not found' });
   }
-  s.uploads.delete(uploadId);
 
   let payload;
   if (item.mimetype.startsWith('image/')) {
@@ -463,11 +467,18 @@ app.post('/messages/send/media', requireDeviceAuth, async (req, res) => {
     payload = { document: item.buffer, fileName: item.filename, mimetype: item.mimetype, caption: caption || undefined };
   }
 
-  const sent = await s.sock.sendMessage(toJid(to), payload);
-  const messageId = sent?.key?.id || crypto.randomUUID();
-  s.sentByApiIds.add(messageId);
-  s.dailyUsed += 1;
-  res.json({ data: { message_id: messageId } });
+  try {
+    const sent = await s.sock.sendMessage(toJid(to), payload);
+    s.uploads.delete(uploadId);
+    const messageId = sent?.key?.id || crypto.randomUUID();
+    s.sentByApiIds.add(messageId);
+    s.dailyUsed += 1;
+    manager.addLog(req.waDevice.device_id, 'info', `Media sent to ${to}: ${item.filename} (id=${messageId})`);
+    res.json({ data: { message_id: messageId } });
+  } catch (err) {
+    manager.addLog(req.waDevice.device_id, 'error', `send/media to ${to} failed: ${err.message}`);
+    res.status(500).json({ message: err.message || 'Failed to send media' });
+  }
 });
 
 app.post('/messages/typing/start', requireDeviceAuth, async (req, res) => {
