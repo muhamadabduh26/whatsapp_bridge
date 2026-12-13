@@ -48,6 +48,40 @@ const manager = new WaManager({
 const app = express();
 app.use(express.json());
 const upload = multer({ storage: multer.memoryStorage() });
+const rawChunkParser = express.raw({ type: () => true, limit: '20mb' });
+
+const DEFAULT_CHUNK_SIZE = Number(process.env.UPLOAD_CHUNK_SIZE || 1048576); // 1 MiB
+const UPLOAD_TTL_MS = Number(process.env.UPLOAD_TTL_MS || 3600 * 1000); // 1 hour
+const pendingUploads = new Map();
+
+function signChunkUrl({ uploadId, index, expiresSec, secret }) {
+  const payload = `${uploadId}:${index}:${expiresSec}`;
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+function verifyChunkSignature({ uploadId, index, expiresSec, sig, secret }) {
+  if (!sig || !expiresSec) return false;
+  const expected = signChunkUrl({ uploadId, index, expiresSec, secret });
+  const sigBuf = Buffer.from(String(sig), 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length) return false;
+  return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+function cleanupExpiredPendingUploads() {
+  const now = Date.now();
+  for (const [id, item] of pendingUploads.entries()) {
+    if (now > item.expiresAt) {
+      pendingUploads.delete(id);
+    }
+  }
+}
+
+function setUploadCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, PUT, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Api-Key, X-Device-Id, X-Requested-With');
+}
 
 // Basic Auth middleware for Web UI & Admin API
 function requireAdminAuth(req, res, next) {
@@ -241,6 +275,171 @@ app.post('/media/upload/direct', requireDeviceAuth, upload.single('file'), (req,
   });
 });
 
+app.post('/media/upload/init-signed', requireDeviceAuth, (req, res) => {
+  cleanupExpiredPendingUploads();
+  const filename = String(req.body?.filename || 'file');
+  const mimetype = String(req.body?.mimetype || 'application/octet-stream');
+  const size = Math.max(0, Number(req.body?.size || 0));
+  const chunkSize = DEFAULT_CHUNK_SIZE;
+  const totalChunks = Math.max(1, Math.ceil(size / chunkSize));
+  const uploadId = crypto.randomUUID();
+  const expiresAtMs = Date.now() + UPLOAD_TTL_MS;
+  const expiresSec = Math.floor(expiresAtMs / 1000);
+  const secret = process.env.UPLOAD_SIGNING_SECRET || req.waDevice.api_key;
+
+  const chunks = [];
+  for (let i = 0; i < totalChunks; i += 1) {
+    const sig = signChunkUrl({ uploadId, index: i, expiresSec, secret });
+    chunks.push({
+      index: i,
+      url: `/media/upload/${uploadId}/chunk?index=${i}&expires=${expiresSec}&sig=${sig}`,
+    });
+  }
+
+  pendingUploads.set(uploadId, {
+    uploadId,
+    deviceId: req.waDevice.device_id,
+    filename,
+    mimetype,
+    size,
+    chunkSize,
+    totalChunks,
+    chunks: new Map(),
+    expiresAt: expiresAtMs,
+    secret,
+  });
+
+  res.json({
+    data: {
+      upload_id: uploadId,
+      total_chunks: totalChunks,
+      chunk_size: chunkSize,
+      chunks,
+      expires_at: new Date(expiresAtMs).toISOString(),
+    },
+  });
+});
+
+function parseChunkBody(req, res, next) {
+  setUploadCorsHeaders(res);
+  if (req.is('multipart/form-data')) {
+    return upload.any()(req, res, next);
+  }
+  return rawChunkParser(req, res, next);
+}
+
+function handleChunkUpload(req, res) {
+  setUploadCorsHeaders(res);
+  const { uploadId } = req.params;
+  const pending = pendingUploads.get(uploadId);
+  if (!pending) {
+    return res.status(404).json({ message: 'Upload session not found' });
+  }
+  if (Date.now() > pending.expiresAt) {
+    pendingUploads.delete(uploadId);
+    return res.status(410).json({ message: 'Upload session expired' });
+  }
+
+  const rawIndex = req.query.index ?? req.body?.index;
+  const index = Number.parseInt(String(rawIndex), 10);
+  if (!Number.isInteger(index) || index < 0 || index >= pending.totalChunks) {
+    return res.status(400).json({ message: 'Invalid chunk index' });
+  }
+
+  const headerDeviceId = req.header('X-Device-Id');
+  const headerApiKey = req.header('X-Api-Key');
+  const device = headerDeviceId ? store.get(headerDeviceId) : null;
+  const hasDeviceAuth = Boolean(
+    device && device.device_id === pending.deviceId && device.api_key === headerApiKey
+  );
+
+  if (!hasDeviceAuth) {
+    const expiresSec = req.query.expires;
+    const sig = req.query.sig;
+    const expiresMs = Number(expiresSec) * 1000;
+    const validSig =
+      Number.isFinite(expiresMs) &&
+      Date.now() <= expiresMs &&
+      verifyChunkSignature({ uploadId, index, expiresSec, sig, secret: pending.secret });
+    if (!validSig) {
+      return res.status(401).json({ message: 'Invalid or expired chunk signature' });
+    }
+  }
+
+  const chunkBuffer = req.files?.[0]?.buffer ?? (Buffer.isBuffer(req.body) ? req.body : null);
+  if (!chunkBuffer) {
+    return res.status(400).json({ message: 'No chunk data uploaded' });
+  }
+
+  pending.chunks.set(index, chunkBuffer);
+
+  res.json({
+    data: {
+      upload_id: uploadId,
+      index,
+      received: chunkBuffer.length,
+      uploaded_chunks: pending.chunks.size,
+      total_chunks: pending.totalChunks,
+    },
+  });
+}
+
+app.options('/media/upload/:uploadId/chunk', (req, res) => {
+  setUploadCorsHeaders(res);
+  res.sendStatus(204);
+});
+app.post('/media/upload/:uploadId/chunk', parseChunkBody, handleChunkUpload);
+app.put('/media/upload/:uploadId/chunk', parseChunkBody, handleChunkUpload);
+
+app.post('/media/upload/:uploadId/complete', requireDeviceAuth, (req, res) => {
+  const { uploadId } = req.params;
+  const pending = pendingUploads.get(uploadId);
+  if (!pending || pending.deviceId !== req.waDevice.device_id) {
+    return res.status(404).json({ message: 'Upload session not found' });
+  }
+  if (Date.now() > pending.expiresAt) {
+    pendingUploads.delete(uploadId);
+    return res.status(410).json({ message: 'Upload session expired' });
+  }
+
+  const missingChunks = [];
+  const orderedBuffers = [];
+  for (let i = 0; i < pending.totalChunks; i += 1) {
+    const chunk = pending.chunks.get(i);
+    if (!chunk) {
+      missingChunks.push(i);
+    } else {
+      orderedBuffers.push(chunk);
+    }
+  }
+
+  if (missingChunks.length > 0) {
+    return res.status(422).json({
+      message: 'Missing chunks',
+      missing_chunks: missingChunks,
+    });
+  }
+
+  const buffer = Buffer.concat(orderedBuffers);
+  pendingUploads.delete(uploadId);
+
+  req.waSession.uploads.set(uploadId, {
+    buffer,
+    filename: pending.filename,
+    mimetype: pending.mimetype,
+    size: buffer.length,
+  });
+
+  res.json({
+    data: {
+      upload_id: uploadId,
+      filename: pending.filename,
+      mimetype: pending.mimetype,
+      size: buffer.length,
+    },
+  });
+});
+
 app.post('/messages/send/media', requireDeviceAuth, async (req, res) => {
   const s = req.waSession;
   if (!s.sock || !s.isConnected) {
@@ -348,4 +547,5 @@ app.listen(PORT, HOST, () => {
   console.log(`[whatsapp-baileys-bridge] Web UI: http://${HOST}:${PORT}/ (user: ${ADMIN_USER})`);
   manager.startAllEnabled();
   setInterval(() => manager.cleanupMediaCache(), 6 * 3600 * 1000);
+  setInterval(cleanupExpiredPendingUploads, 15 * 60 * 1000);
 });
