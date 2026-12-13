@@ -368,10 +368,28 @@ function handleChunkUpload(req, res) {
 
   const chunkBuffer = req.files?.[0]?.buffer ?? (Buffer.isBuffer(req.body) ? req.body : null);
   if (!chunkBuffer) {
+    manager.addLog(
+      pending.deviceId,
+      'error',
+      `Chunk ${index} rejected for ${uploadId}: no buffer (content-type=${req.header('content-type') || 'none'})`
+    );
     return res.status(400).json({ message: 'No chunk data uploaded' });
+  }
+  if (pending.size > 0 && chunkBuffer.length === 0) {
+    manager.addLog(
+      pending.deviceId,
+      'error',
+      `Chunk ${index} rejected for ${uploadId}: 0 bytes received (expected total ${pending.size} bytes, content-type=${req.header('content-type') || 'none'}, content-length=${req.header('content-length') || 'none'})`
+    );
+    return res.status(400).json({ message: 'Empty chunk received' });
   }
 
   pending.chunks.set(index, chunkBuffer);
+  manager.addLog(
+    pending.deviceId,
+    'info',
+    `Chunk ${index + 1}/${pending.totalChunks} received for ${uploadId}: ${chunkBuffer.length} bytes (content-type=${req.header('content-type') || 'none'})`
+  );
 
   res.json({
     data: {
