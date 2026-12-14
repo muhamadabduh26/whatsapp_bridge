@@ -473,9 +473,12 @@ export class WaManager {
               s.sentByApiIds.delete(messageId);
               continue;
             }
+            const toLid = remoteJid.endsWith('@lid') ? remoteJid : null;
+            const toPhone = await this.resolvePhone(sock, s, remoteJid, msg.key.remoteJidAlt || msg.key.senderPn);
             await this.dispatchEvent(deviceId, 'message.sent_from_device', {
               message_id: messageId,
-              to: jidToPhone(remoteJid),
+              to: toPhone,
+              to_lid: toLid,
               type: extracted.type,
               text: extracted.text,
               caption: extracted.caption,
